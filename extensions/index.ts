@@ -122,6 +122,8 @@ export default function (pi: ExtensionAPI): void {
 	let planMarkdown = "";
 	/** Candidate plan waiting for the agent run to settle before prompting. */
 	let pendingPlan: PlanStep[] = [];
+	/** Live activity line for the plan board (tool currently running). */
+	let planActivity: string | undefined;
 
 	function currentModeName(): string | undefined {
 		return current?.name;
@@ -227,7 +229,10 @@ export default function (pi: ExtensionAPI): void {
 	 */
 	/** Tracked plan is visible while in plan mode or during plan execution. */
 	function planWidgetVisible(): boolean {
-		return planSteps.length > 0 && (current?.name === "plan" || planExecuting);
+		if (planSteps.length === 0) return false;
+		// Once every step is checked the board is finished and goes away.
+		if (completedCount(planSteps) === planSteps.length) return false;
+		return current?.name === "plan" || planExecuting;
 	}
 
 	/**
@@ -245,7 +250,9 @@ export default function (pi: ExtensionAPI): void {
 			return;
 		}
 		if (planWidgetVisible()) {
-			ctx.ui.setWidget(PLAN_WIDGET_KEY, renderStepLines(planSteps, (c, t) => ctx.ui.theme.fg(c as ThemeColor, t)));
+			const lines = renderStepLines(planSteps, (c, t) => ctx.ui.theme.fg(c as ThemeColor, t));
+			if (planActivity) lines.push(ctx.ui.theme.fg("accent", "▶ " + planActivity));
+			ctx.ui.setWidget(PLAN_WIDGET_KEY, lines);
 			ctx.ui.setStatus(PLAN_WIDGET_KEY, ctx.ui.theme.fg("accent", `📋 ${completedCount(planSteps)}/${planSteps.length}`));
 		} else {
 			ctx.ui.setWidget(PLAN_WIDGET_KEY, undefined);
@@ -271,6 +278,7 @@ export default function (pi: ExtensionAPI): void {
 		planExecuting = executing === true && planSteps.length > 0;
 		planMarkdown = markdown.trim();
 		pendingPlan = [];
+		planActivity = undefined;
 	}
 
 	function restoreBranchState(ctx: ExtensionContext): void {
@@ -531,6 +539,51 @@ export default function (pi: ExtensionAPI): void {
 		restorePlanState(undefined, false);
 	});
 
+	/** One-line summary of a tool call's arguments for the board activity line. */
+	function describeToolArgs(toolName: string, args: unknown): string {
+		if (typeof args !== "object" || args === null) return "";
+		const a = args as Record<string, unknown>;
+		const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+		const path = str(a.path) ?? str(a.file_path);
+		if (toolName === "bash") {
+			const cmd = str(a.command) ?? "";
+			const one = cmd.replace(/\s+/g, " ");
+			return one.length > 48 ? one.slice(0, 47) + "…" : one;
+		}
+		if (path) return path.length > 48 ? "…" + path.slice(-47) : path;
+		const q = str(a.query) ?? str(a.pattern);
+		return q ? (q.length > 48 ? q.slice(0, 47) + "…" : q) : "";
+	}
+
+	// Live plan board: show the tool currently running underneath the checklist.
+	pi.on("tool_execution_start", (event, ctx) => {
+		if (!planWidgetVisible()) return;
+		const brief = describeToolArgs(event.toolName, event.args);
+		planActivity = brief ? `${event.toolName} · ${brief}` : event.toolName;
+		updatePlanWidget(ctx);
+	});
+	pi.on("tool_execution_end", (event, ctx) => {
+		if (!planWidgetVisible()) return;
+		if (planActivity && planActivity.startsWith(event.toolName)) planActivity = undefined;
+		updatePlanWidget(ctx);
+	});
+
+	// Stream-scan assistant output for [DONE:n] so steps check off near-real-time
+	// (message_end already handles the final text; this just makes it faster).
+	let lastStreamScan = 0;
+	pi.on("message_update", (event, ctx) => {
+		if (planSteps.length === 0 || !planWidgetVisible()) return;
+		const now = Date.now();
+		if (now - lastStreamScan < 700) return;
+		lastStreamScan = now;
+		const text = assistantText(event.message);
+		if (!text) return;
+		if (markCompletedSteps(text, planSteps) > 0) {
+			updatePlanWidget(ctx);
+			persist();
+		}
+	});
+
 	// Read-only enforcement: blocks write tools and unsafe bash.
 	pi.on("tool_call", (event) => {
 		if (!current) return;
@@ -671,6 +724,50 @@ export default function (pi: ExtensionAPI): void {
 					case "implement":
 						await executePlan(ctx);
 						return;
+					case "done": {
+						if (planSteps.length === 0) {
+							ctx.ui.notify("No tracked plan is currently available.", "warning");
+							return;
+						}
+						const arg = (rest[0] ?? "").toLowerCase();
+						let n = 0;
+						if (arg === "all") {
+							for (const step of planSteps) {
+								if (!step.completed) {
+									step.completed = true;
+									n++;
+								}
+							}
+						} else if (/^\d+$/.test(arg)) {
+							const item = planSteps.find((step) => step.step === Number(arg));
+							if (item && !item.completed) {
+								item.completed = true;
+								n = 1;
+							}
+						}
+						updatePlanWidget(ctx);
+						persist();
+						if (n === 0) {
+							ctx.ui.notify("No new steps marked complete.", "info");
+						} else if (completedCount(planSteps) === planSteps.length) {
+							ctx.ui.notify(`[modes] Plan complete: ${n} step(s) marked done.`, "info");
+						} else {
+							ctx.ui.notify(`Marked ${n} step(s) complete. ${completedCount(planSteps)}/${planSteps.length}.`, "info");
+						}
+						return;
+					}
+					case "dismiss": {
+						if (planSteps.length === 0) {
+							ctx.ui.notify("No tracked plan to dismiss.", "info");
+							return;
+						}
+						planActivity = undefined;
+						restorePlanState(undefined, false);
+						updatePlanWidget(ctx);
+						persist();
+						ctx.ui.notify("Plan tracking dismissed.", "info");
+						return;
+					}
 				}
 			}
 			switchTo(arg, ctx);
